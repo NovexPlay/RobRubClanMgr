@@ -1,2 +1,3 @@
-# RobRubClanMgr
-Repo to build Rob Run clan manager.
+# Rob Run - Clan Manager
+
+## Project Overview
