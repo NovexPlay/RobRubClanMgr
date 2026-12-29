@@ -24,15 +24,15 @@ Live at https://goblin-den.workslike.workers.dev. It runs on Cloudflare Workers 
 All money is in thousands: `250` means $250k.
 
 ## Change something and publish it
-You need Node.js 22 or newer.
+1. Make the change on a new branch and open a pull request into `main`.
+2. GitHub runs the checks. The repo owner reviews and approves it.
+3. **Merging into `main` publishes it to the live site** through Cloudflare, usually within a few minutes. Changes to `mobile/` or to `.md` files alone don't publish anything.
 
-    npm install
-    npx wrangler login
-    npx wrangler deploy
+To undo a publish: Cloudflare, **goblin-den**, **Deployments**, then **Rollback** on an earlier version. That restores the code, not the data.
 
 If you change text or buttons in Discord, raise `VERSION` near the top of `src/discord.js`. The bot then updates its commands and posts within about a minute.
 
-If you change `schema.sql`, the live database does not change by itself. Add the column by hand first:
+If you change `schema.sql`, the live database does not change by itself. Add the column by hand **before merging**:
 
     npx wrangler d1 execute goblin-den --remote --command "ALTER TABLE ..."
 
@@ -50,7 +50,9 @@ The code does not include payments, plants or UIDs. Those are in the database:
 
 Keep that file private, because it holds members' UIDs and login sessions.
 
-## Run the checks
+## Run the checks on your own computer
+You need Node.js 22 or newer.
+
     npm install
     cp test/dev.vars.example .dev.vars
     bash start-test.sh
