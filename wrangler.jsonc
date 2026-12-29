@@ -1,0 +1,16 @@
+{
+  "name": "goblin-den",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-11-01",
+  "assets": { "directory": "./public", "run_worker_first": ["/api/*", "/auth/*", "/discord"] },
+  "d1_databases": [{ "binding": "DB", "database_name": "goblin-den", "database_id": "163d8cf8-aa1f-46f0-b836-3c08a5ca2498" }],
+  "triggers": { "crons": ["* * * * *"] },
+  "observability": { "enabled": true },
+  "vars": {
+    "GUILD_ID": "1569677931255562344",
+    "DISCORD_CLIENT_ID": "1586229155895447554",
+    "SITE_URL": "https://goblin-den.workslike.workers.dev"
+  }
+  // Roles and channels are chosen on the site's Setup page.
+  // Secrets, added in Cloudflare and never put here: DISCORD_CLIENT_SECRET, DISCORD_BOT_TOKEN
+}
