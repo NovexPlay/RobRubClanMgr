@@ -1,0 +1,36 @@
+# Runs the checks on every pull request, and again on main.
+# They use a stand-in for Discord and a made-up clan, never the live site.
+name: Checks
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  checks:
+    name: Website, bot and API
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Start the test copy
+        run: |
+          cp test/dev.vars.example .dev.vars
+          bash start-test.sh
+      - name: Run the checks
+        run: node test/run.mjs
+      - name: Check that the demo clan still works
+        run: |
+          bash start-test.sh
+          node test/demo.mjs > /dev/null
+      - name: Rehearse publishing
+        run: npx wrangler deploy --dry-run
+      - name: Show the logs if something failed
+        if: failure()
+        run: tail -n 40 /tmp/dev.log /tmp/fd.log /tmp/d1.log
