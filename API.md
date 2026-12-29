@@ -154,6 +154,23 @@ Phones lose signal, and `extra`, `repay` and `farm` **add** money, so sending on
 
 The same ID is counted once within 24 hours.
 
+## Other websites that read our data
+A website can be allowed to read the clan's data, but never change it. The list is fixed in `src/index.js`, and today it holds one:
+
+| Website | Login returns to |
+|---|---|
+| Rob Run Sidekick, `https://rob-run-sidekick.apps.grok.bot` | `https://rob-run-sidekick.apps.grok.bot/goblin/callback` |
+
+It logs in the same way as the app, with one addition: name the return address, exactly as listed and URL-encoded.
+
+    https://goblin-den.workslike.workers.dev/auth/app?code_challenge=CHALLENGE&state=STATE&redirect_uri=https%3A%2F%2Frob-run-sidekick.apps.grok.bot%2Fgoblin%2Fcallback
+
+Without `redirect_uri`, the login returns to `goblinden://login`. Any address that isn't on the list gets a 400.
+
+- **Its pages may call** `POST /token`, `POST /logout`, `GET /state` and `GET /alltime` from a browser, with the `Authorization` and `Content-Type` headers. Don't send cookies (`credentials`).
+- **Its tokens are read-only.** Every change gets a 403, wherever it's sent from.
+- Members see what they would see on our site, so a leader's login also returns `activity` and `uids`. Don't show those to anyone else.
+
 ## Errors
 Errors look like `{ "error": "A sentence you can show to the person." }`
 

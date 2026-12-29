@@ -4,7 +4,11 @@ import { interaction, updateBoard, connect, refreshCommands } from "./discord.js
 
 const SESSION_DAYS = 7;
 const APP_SESSION_DAYS = 30;
-const APP_LINK = "goblinden://login"; // the only place a mobile login may return to
+// The only places an app login may return to. Sidekick is someone else's website, so its logins can read but never change anything.
+const SIDEKICK = "https://rob-run-sidekick.apps.grok.bot";
+const RETURN_TO = { app: "goblinden://login", sidekick: `${SIDEKICK}/goblin/callback` };
+// What Sidekick's pages may call from a browser.
+const SIDEKICK_CALLS = { token: "POST", logout: "POST", state: "GET", alltime: "GET" };
 const RECHECK_MS = 2 * 60 * 1000; // how long a Discord access check is trusted
 const REQUIRED = ["GUILD_ID", "DISCORD_CLIENT_ID", "DISCORD_CLIENT_SECRET", "DISCORD_BOT_TOKEN"];
 
@@ -90,44 +94,51 @@ async function checkPerson(env, id) {
 
 // The website logs in with a cookie, the mobile app with a token in the Authorization header. They never mix.
 const bearer = (req) => (req.headers.get("Authorization") || "").match(/^Bearer ([0-9a-f]{64})$/i)?.[1] || null;
-async function startSession(env, id, days) {
+// Read-only logins are stored under another name, so anything that doesn't look for them turns them away.
+const readOnlyKey = (hash) => `read:${hash}`;
+async function startSession(env, id, days, readOnly) {
   const token = randomToken(), expires = Date.now() + days * 864e5;
   await env.DB.batch([
     env.DB.prepare("DELETE FROM sessions WHERE expires_at < ?").bind(Date.now()),
-    env.DB.prepare("INSERT INTO sessions VALUES (?, ?, ?)").bind(await sha256(token), id, expires),
+    env.DB.prepare("INSERT INTO sessions VALUES (?, ?, ?)").bind(readOnly ? readOnlyKey(await sha256(token)) : await sha256(token), id, expires),
   ]);
   return { token, expires };
 }
 
-async function currentUser(req, env, token = cookie(req, "__Host-session")) {
+// Only the API passes an appLogin. Without one this is the website, where read-only logins don't exist.
+async function currentUser(req, env, appLogin) {
+  const token = appLogin || cookie(req, "__Host-session");
   if (!token) throw new HttpError(401, "Log in with Discord first.");
-  const row = await env.DB.prepare(`SELECT s.discord_id AS id, p.name, p.is_member AS member, p.is_leader AS leader, p.is_playing AS playing, p.checked_at
-    FROM sessions s LEFT JOIN people p USING (discord_id) WHERE s.token_hash=? AND s.expires_at>?`).bind(await sha256(token), Date.now()).first();
+  const hash = await sha256(token);
+  const row = await env.DB.prepare(`SELECT s.token_hash, s.discord_id AS id, p.name, p.is_member AS member, p.is_leader AS leader, p.is_playing AS playing, p.checked_at
+    FROM sessions s LEFT JOIN people p USING (discord_id) WHERE s.token_hash IN (?, ?) AND s.expires_at>?`).bind(hash, appLogin ? readOnlyKey(hash) : hash, Date.now()).first();
   if (!row) throw new HttpError(401, "Log in with Discord first.");
   const user = !row.checked_at || Date.now() - row.checked_at > RECHECK_MS ? await checkPerson(env, row.id) : row;
   if (!user || !user.member) throw new HttpError(403, "You need the Member role in The Loot Goblins to see this.");
-  return user;
+  return { ...user, readOnly: row.token_hash !== hash };
 }
 
 async function login(req, env) {
   const { pathname, searchParams: q } = new URL(req.url), app = pathname === "/auth/app";
   // The app proves later that it started this login, with the secret behind this challenge (PKCE, S256).
   if (app && !(/^[\w-]{43}$/.test(q.get("code_challenge") || "") && /^[\w-]{8,128}$/.test(q.get("state") || ""))) throw new HttpError(400, "code_challenge and state are needed.");
-  if (missing(env).length) return app ? Response.redirect(`${APP_LINK}?error=setup&state=${q.get("state")}`, 302) : Response.redirect(new URL("/?error=setup", req.url), 302);
+  const client = Object.keys(RETURN_TO).find((k) => RETURN_TO[k] === (q.get("redirect_uri") ?? RETURN_TO.app));
+  if (app && !client) throw new HttpError(400, "That redirect_uri isn't on the list.");
+  if (missing(env).length) return app ? Response.redirect(`${RETURN_TO[client]}?error=setup&state=${q.get("state")}`, 302) : Response.redirect(new URL("/?error=setup", req.url), 302);
   const state = randomToken();
   const url = new URL("https://discord.com/oauth2/authorize");
   url.search = new URLSearchParams({ client_id: env.DISCORD_CLIENT_ID, response_type: "code", scope: "identify",
     redirect_uri: new URL("/auth/callback", req.url).href, state });
   const res = new Response(null, { status: 302, headers: { Location: url.href, "Set-Cookie": setCookie("__Host-state", state, 600) } });
-  res.headers.append("Set-Cookie", app ? setCookie("__Host-app", `${q.get("code_challenge")}.${q.get("state")}`, 600) : setCookie("__Host-app", "", 0));
+  res.headers.append("Set-Cookie", app ? setCookie("__Host-app", `${q.get("code_challenge")}.${q.get("state")}.${client}`, 600) : setCookie("__Host-app", "", 0));
   return res;
 }
 
 async function callback(req, env) {
   const url = new URL(req.url);
-  const [challenge, appState] = (cookie(req, "__Host-app") || "").split(".");
+  const [challenge, appState, client] = (cookie(req, "__Host-app") || "").split(".");
   const back = (error, code) => {
-    const to = challenge ? `${APP_LINK}?${new URLSearchParams({ ...(error ? { error } : { code }), state: appState })}` : error ? `/?error=${error}` : "/";
+    const to = challenge ? `${client === "sidekick" ? RETURN_TO.sidekick : RETURN_TO.app}?${new URLSearchParams({ ...(error ? { error } : { code }), state: appState })}` : error ? `/?error=${error}` : "/";
     const res = new Response(null, { status: 302, headers: { Location: to, "Set-Cookie": setCookie("__Host-state", "", 0) } });
     if (challenge) res.headers.append("Set-Cookie", setCookie("__Host-app", "", 0));
     return res;
@@ -151,7 +162,7 @@ async function callback(req, env) {
     const code = randomToken();
     await env.DB.batch([
       env.DB.prepare("DELETE FROM app_codes WHERE expires_at < ?").bind(Date.now()),
-      env.DB.prepare("INSERT INTO app_codes VALUES (?, ?, ?, ?)").bind(await sha256(code), challenge, person.id, Date.now() + 120000),
+      env.DB.prepare("INSERT INTO app_codes VALUES (?, ?, ?, ?)").bind(await sha256(code), client === "sidekick" ? `${challenge}.sidekick` : challenge, person.id, Date.now() + 120000),
     ]);
     return back(null, code);
   }
@@ -167,8 +178,9 @@ async function appToken(req, env) {
   // Deleting the code while reading it means it only ever works once.
   const row = await env.DB.prepare("DELETE FROM app_codes WHERE code_hash=? RETURNING challenge, discord_id AS id, expires_at").bind(await sha256(code)).first();
   const proof = btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  if (!row || row.expires_at < Date.now() || row.challenge !== proof) throw new HttpError(400, "This login has expired. Log in again.");
-  const { token, expires } = await startSession(env, row.id, APP_SESSION_DAYS);
+  const [challenge, client] = (row?.challenge || "").split(".");
+  if (!row || row.expires_at < Date.now() || challenge !== proof) throw new HttpError(400, "This login has expired. Log in again.");
+  const { token, expires } = await startSession(env, row.id, APP_SESSION_DAYS, client === "sidekick");
   return json({ token, expires_at: expires });
 }
 
@@ -180,12 +192,14 @@ async function v1(req, env, path, ctx) {
   const token = bearer(req);
   if (!token) throw new HttpError(401, "Log in with Discord first.");
   if (post && path === "logout") {
-    await env.DB.prepare("DELETE FROM sessions WHERE token_hash=?").bind(await sha256(token)).run();
+    const hash = await sha256(token);
+    await env.DB.prepare("DELETE FROM sessions WHERE token_hash IN (?, ?)").bind(hash, readOnlyKey(hash)).run();
     return new Response(null, { status: 204 });
   }
   const user = await currentUser(req, env, token);
   if (get && path === "state") return json(await state(env, user));
   if (get && path === "alltime") return json(await allTime(env));
+  if (post && user.readOnly) throw new HttpError(403, "This app can read the clan's data but not change it.");
   // Discord setup stays on the website.
   if (post && path !== "setup") {
     const given = req.headers.get("Idempotency-Key");
@@ -620,53 +634,68 @@ async function postUids(env) {
 
 /* ---------- entry points ---------- */
 
+async function handle(req, base, ctx) {
+  const { pathname } = new URL(req.url);
+  try {
+    const env = await configure(base);
+    if (pathname === "/api/v1" || pathname.startsWith("/api/v1/")) return await v1(req, env, pathname.slice(8), ctx);
+    if (req.method === "GET") {
+      if (pathname === "/auth/login" || pathname === "/auth/app") return await login(req, env);
+      if (pathname === "/auth/callback") {
+        try { return await callback(req, env); }
+        catch (e) { console.error(e); return Response.redirect(new URL("/?error=discord", req.url), 302); }
+      }
+      if (pathname === "/api/state") {
+        if (missing(env).length) throw new HttpError(503, "setup");
+        return json(await state(env, await currentUser(req, env)));
+      }
+    }
+    if (req.method === "GET" && pathname === "/api/alltime") {
+      if (missing(env).length) throw new HttpError(503, "setup");
+      await currentUser(req, env);
+      return json(await allTime(env));
+    }
+    if (req.method === "GET" && pathname === "/api/setup") {
+      if (missing(env).length) throw new HttpError(503, "setup");
+      const user = await currentUser(req, env);
+      if (user.id !== (await ownerId(env))) throw new HttpError(403, "Only the server owner can open the setup.");
+      return json(await setupInfo(env));
+    }
+    if (req.method === "POST") {
+      if (pathname === "/discord") return await interaction(req, env, ctx);
+      if (pathname === "/auth/logout") {
+        if (req.headers.get("Origin") !== new URL(req.url).origin) throw new HttpError(403, "Request blocked.");
+        const token = cookie(req, "__Host-session");
+        if (token) await env.DB.prepare("DELETE FROM sessions WHERE token_hash=?").bind(await sha256(token)).run();
+        return new Response(null, { status: 204, headers: { "Set-Cookie": setCookie("__Host-session", "", 0) } });
+      }
+      if (pathname.startsWith("/api/")) {
+        if (missing(env).length) throw new HttpError(503, "setup");
+        return await act(req, env, pathname.slice(5), ctx);
+      }
+    }
+    return json({ error: "Not found." }, 404);
+  } catch (e) {
+    if (e instanceof HttpError) return json({ error: e.message }, e.status);
+    console.error(e);
+    return json({ error: "Something broke on our side. Try again in a minute." }, 500);
+  }
+}
+
 export default {
   async fetch(req, base, ctx) {
-    const { pathname } = new URL(req.url);
-    try {
-      const env = await configure(base);
-      if (pathname === "/api/v1" || pathname.startsWith("/api/v1/")) return await v1(req, env, pathname.slice(8), ctx);
-      if (req.method === "GET") {
-        if (pathname === "/auth/login" || pathname === "/auth/app") return await login(req, env);
-        if (pathname === "/auth/callback") {
-          try { return await callback(req, env); }
-          catch (e) { console.error(e); return Response.redirect(new URL("/?error=discord", req.url), 302); }
-        }
-        if (pathname === "/api/state") {
-          if (missing(env).length) throw new HttpError(503, "setup");
-          return json(await state(env, await currentUser(req, env)));
-        }
-      }
-      if (req.method === "GET" && pathname === "/api/alltime") {
-        if (missing(env).length) throw new HttpError(503, "setup");
-        await currentUser(req, env);
-        return json(await allTime(env));
-      }
-      if (req.method === "GET" && pathname === "/api/setup") {
-        if (missing(env).length) throw new HttpError(503, "setup");
-        const user = await currentUser(req, env);
-        if (user.id !== (await ownerId(env))) throw new HttpError(403, "Only the server owner can open the setup.");
-        return json(await setupInfo(env));
-      }
-      if (req.method === "POST") {
-        if (pathname === "/discord") return await interaction(req, env, ctx);
-        if (pathname === "/auth/logout") {
-          if (req.headers.get("Origin") !== new URL(req.url).origin) throw new HttpError(403, "Request blocked.");
-          const token = cookie(req, "__Host-session");
-          if (token) await env.DB.prepare("DELETE FROM sessions WHERE token_hash=?").bind(await sha256(token)).run();
-          return new Response(null, { status: 204, headers: { "Set-Cookie": setCookie("__Host-session", "", 0) } });
-        }
-        if (pathname.startsWith("/api/")) {
-          if (missing(env).length) throw new HttpError(503, "setup");
-          return await act(req, env, pathname.slice(5), ctx);
-        }
-      }
-      return json({ error: "Not found." }, 404);
-    } catch (e) {
-      if (e instanceof HttpError) return json({ error: e.message }, e.status);
-      console.error(e);
-      return json({ error: "Something broke on our side. Try again in a minute." }, 500);
+    const { pathname } = new URL(req.url), path = pathname.startsWith("/api/v1/") ? pathname.slice(8) : "";
+    const method = Object.hasOwn(SIDEKICK_CALLS, path) ? SIDEKICK_CALLS[path] : null, asking = req.method === "OPTIONS";
+    if (!method || !(asking || req.method === method)) return handle(req, base, ctx);
+    // Browsers only let another website read a reply that names it. Errors are included, so it can show them.
+    const res = asking ? new Response(null, { status: 204 }) : await handle(req, base, ctx);
+    res.headers.set("Access-Control-Allow-Origin", SIDEKICK);
+    if (asking) {
+      res.headers.set("Access-Control-Allow-Methods", method);
+      res.headers.set("Access-Control-Allow-Headers", "Authorization, Content-Type");
+      res.headers.set("Access-Control-Max-Age", "3600");
     }
+    return res;
   },
   async scheduled(event, base) {
     const env = await configure(base);
